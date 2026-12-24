@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""
+sysjarvis (alias: jarvis) — Control CLI for J.A.R.V.I.S. Voice HUD & Daemon
+"""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import websockets
+from _sysfzf import fzf_menu, is_tty
+
+HOME = Path.home()
+CONFIG_PATH = HOME / ".config/jarvis/config.json"
+VENV_PY = HOME / ".local/share/jarvis/venv/bin/python"
+DAEMON_PY = HOME / "dotfiles/jarvis/daemon/jarvis_daemon.py"
+SERVICE = "jarvis.service"
+
+CYAN = "\033[38;2;0;229;255m"
+GREEN = "\033[38;2;109;213;140m"
+AMBER = "\033[38;2;255;179;0m"
+RED = "\033[38;2;242;139;130m"
+DIM = "\033[2m"
+BOLD = "\033[1m"
+RST = "\033[0m"
+
+
+def load_cfg():
+    default = {
+        "conversation_id": "",
+        "ws_host": "127.0.0.1",
+        "ws_port": 8765,
+        "dock_usb_id": "0bda:8153",
+        "workspace_id": 3,
+    }
+    if CONFIG_PATH.exists():
+        try:
+            default.update(json.loads(CONFIG_PATH.read_text()))
+        except Exception:
+            pass
+    return default
+
+
+def is_dock_connected(usb_id: str) -> bool:
+    try:
+        vid, pid = usb_id.lower().split(":")
+        for dev in Path("/sys/bus/usb/devices").iterdir():
+            vf, pf = dev / "idVendor", dev / "idProduct"
+            if vf.exists() and pf.exists():
+                if vf.read_text().strip().lower() == vid and pf.read_text().strip().lower() == pid:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def service_active() -> bool:
+    r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", SERVICE])
+    return r.returncode == 0
+
+
+def ws_command(cfg, payload: dict) -> dict | None:
+    """Send one JSON command directly to jarvis_daemon over WebSocket."""
+    url = f"ws://{cfg['ws_host']}:{cfg['ws_port']}"
+
+    async def _run():
+        async with websockets.connect(url, open_timeout=2, close_timeout=2) as ws:
+            await ws.recv()
+            await ws.send(json.dumps(payload))
+            return json.loads(await asyncio.wait_for(ws.recv(), timeout=4))
+
+    try:
+        return asyncio.run(_run())
+    except Exception:
+        return None
+
+
+def print_status(cfg):
+    active = service_active()
+    dock = is_dock_connected(cfg["dock_usb_id"])
+    ws_data = ws_command(cfg, {"cmd": "status"}) if active else None
+
+    st_col = GREEN if active else RED
+    st_txt = "ONLINE" if active else "OFFLINE"
+    dock_col = GREEN if dock else AMBER
+    dock_txt = f"COLLEGATA ({cfg['dock_usb_id']})" if dock else "SCOLLEGATA"
+    mode = ws_data.get("state", "?") if ws_data else "INACTIVE"
+    aec = "ON (WebRTC)" if (ws_data and ws_data.get("aecActive")) else "OFF"
+    stt = ws_data.get("sttBackend", "?") if ws_data else "?"
+    tts = ws_data.get("ttsBackend", "?") if ws_data else "?"
+    brain = ws_data.get("brainBackend", "?") if ws_data else "?"
+
+    print(f"{CYAN}{BOLD}╭─ J.A.R.V.I.S. 3.0 Voice HUD ───────────────────────╮{RST}")
+    print(f"{CYAN}│{RST}  Servizio   : {st_col}{BOLD}● {st_txt}{RST}  {DIM}({mode}){RST}")
+    print(f"{CYAN}│{RST}  Brain      : {CYAN}{BOLD}{brain}{RST}  {DIM}(+ AGY fallback){RST}")
+    print(f"{CYAN}│{RST}  Audio      : {GREEN if 'ON' in aec else AMBER}AEC {aec}{RST}  {DIM}| STT: {stt} | TTS: {tts}{RST}")
+    print(f"{CYAN}│{RST}  Dock USB   : {dock_col}{dock_txt}{RST}")
+    print(f"{CYAN}╰────────────────────────────────────────────────────╯{RST}")
+    print(f"{DIM}  Comandi: jarvis on|off|restart|reload|commands|rules|memory|toggle|groq|google-auth|gmail-add|logs{RST}")
+
+
+def _set_secret(key: str, value: str) -> None:
+    sec = HOME / ".config/jarvis/secrets.env"
+    sec.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    found = False
+    if sec.exists():
+        for line in sec.read_text().splitlines():
+            if line.strip().startswith(f"{key}="):
+                lines.append(f"{key}={value}")
+                found = True
+            elif line.strip():
+                lines.append(line)
+    if not found:
+        lines.append(f"{key}={value}")
+    sec.write_text("\n".join(lines) + "\n")
+    os.chmod(sec, 0o600)
+
+
+def interactive_menu(cfg):
+    active = service_active()
+    items = [
+        (f"{CYAN}[STATO]{RST}        Stato J.A.R.V.I.S. 3.0        {DIM}(jarvis status){RST}", "status"),
+        (f"{CYAN}[TOGGLE HUD]{RST}   Apri / Chiudi HUD vocale      {DIM}(jarvis toggle){RST}", "toggle"),
+    ]
+    if active:
+        items.append((f"{RED}[SPEGNI]{RST}       Spegni servizio (0 RAM)       {DIM}(jarvis off){RST}", "off"))
+        items.append((f"{AMBER}[RIAVVIA]{RST}      Riavvia servizio              {DIM}(jarvis restart){RST}", "restart"))
+    else:
+        items.append((f"{GREEN}[ACCENDI]{RST}      Avvia servizio                {DIM}(jarvis on){RST}", "on"))
+    items.extend([
+        (f"{GREEN}[RICARICA]{RST}     Ricarica playbook comandi     {DIM}(jarvis reload){RST}", "reload"),
+        (f"{CYAN}[COMANDI]{RST}      Lista playbook Level-0        {DIM}(jarvis commands){RST}", "commands"),
+        (f"{AMBER}[REGOLE]{RST}       Modifica rules.md             {DIM}(jarvis rules edit){RST}", "rules_edit"),
+        (f"{CYAN}[MEMORIA]{RST}      Mostra ricordi salvati        {DIM}(jarvis memory){RST}", "memory"),
+        (f"{RED}[SVUOTA MEM]{RST}   Cancella memoria persistente  {DIM}(jarvis memory clear){RST}", "memory_clear"),
+        (f"{DIM}[LOG LIVE]{RST}     Segui log systemd (Ctrl+C)    {DIM}(jarvis logs){RST}", "logs"),
+    ])
+    st = "ONLINE" if active else "OFFLINE"
+    pick = fzf_menu(items, "J.A.R.V.I.S. >", f"Servizio: {st} · Invio per eseguire")
+    if not pick:
+        return
+    if pick == "rules_edit":
+        sys.argv = [sys.argv[0], "rules", "edit"]
+    elif pick == "memory_clear":
+        sys.argv = [sys.argv[0], "memory", "clear"]
+    else:
+        sys.argv = [sys.argv[0], pick]
+    main()
+
+
+def main():
+    cfg = load_cfg()
+    if len(sys.argv) <= 1 and is_tty():
+        interactive_menu(cfg)
+        return
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+
+    if cmd in ("status", "-s"):
+        print_status(cfg)
+    elif cmd == "on":
+        subprocess.run(["systemctl", "--user", "start", SERVICE], check=False)
+        print(f"{GREEN}●{RST} J.A.R.V.I.S. {BOLD}avviato{RST} (in ascolto per \"Hey Jarvis\" su WS {cfg['workspace_id']})")
+    elif cmd == "off":
+        subprocess.run(["systemctl", "--user", "stop", SERVICE], check=False)
+        subprocess.run(["pkill", "-f", "quickshell -p .*jarvis/hud"], stderr=subprocess.DEVNULL)
+        print(f"{RED}●{RST} J.A.R.V.I.S. {BOLD}spento{RST}")
+    elif cmd == "reload":
+        res = ws_command(cfg, {"cmd": "reload_commands"})
+        if res:
+            print(f"{GREEN}●{RST} Playbook ricaricato: {BOLD}{res.get('commands', 0)} comandi{RST} (cache WAV aggiornata in background)")
+        else:
+            subprocess.run(["systemctl", "--user", "restart", SERVICE], check=False)
+            print(f"{CYAN}●{RST} Servizio riavviato con i comandi aggiornati.")
+    elif cmd == "commands":
+        import yaml
+        yp = HOME / "dotfiles/jarvis/commands.yaml"
+        data = yaml.safe_load(yp.read_text(encoding="utf-8")) or {}
+        print(f"{CYAN}{BOLD}╭─ J.A.R.V.I.S. Playbook ({yp}) ───────────────────╮{RST}")
+        for c in data.get("commands") or []:
+            ph = ", ".join((c.get("phrases") or [])[:2])
+            print(f"{CYAN}│{RST}  {BOLD}{c.get('id',''):<20}{RST} {DIM}{ph}{RST}")
+        print(f"{CYAN}╰────────────────────────────────────────────────────╯{RST}")
+    elif cmd == "rules":
+        rp = HOME / "dotfiles/jarvis/rules.md"
+        if len(sys.argv) >= 3 and sys.argv[2] == "edit":
+            editor = os.environ.get("EDITOR", "nano")
+            os.execvp(editor, [editor, str(rp)])
+        else:
+            print(rp.read_text(encoding="utf-8") if rp.exists() else f"File non trovato: {rp}")
+    elif cmd == "memory":
+        mp = HOME / ".config/jarvis/memory.json"
+        sub = sys.argv[2].lower() if len(sys.argv) >= 3 else "list"
+        if sub == "clear":
+            mp.unlink(missing_ok=True)
+            print(f"{AMBER}●{RST} Memoria persistente svuotata.")
+        else:
+            items = json.loads(mp.read_text(encoding="utf-8")) if mp.exists() else []
+            print(f"{CYAN}{BOLD}╭─ J.A.R.V.I.S. Memoria Persistente ({len(items)} voci) ───────────╮{RST}")
+            if not items:
+                print(f"{CYAN}│{RST}  {DIM}(nessun ricordo salvato){RST}")
+            for i, m in enumerate(items, 1):
+                print(f"{CYAN}│{RST}  {BOLD}{i}.{RST} [{CYAN}{m.get('category','nota')}{RST}] {m.get('fact','')} {DIM}({m.get('saved_at','')[:10]}){RST}")
+            print(f"{CYAN}╰────────────────────────────────────────────────────────╯{RST}")
+            print(f"{DIM}  Usa 'jarvis memory clear' per svuotarla, oppure dillo a voce a Jarvis.{RST}")
+    elif cmd == "restart":
+        subprocess.run(["systemctl", "--user", "restart", SERVICE], check=False)
+        print(f"{CYAN}●{RST} J.A.R.V.I.S. {BOLD}riavviato{RST}")
+    elif cmd == "dock-sync":
+        if is_dock_connected(cfg["dock_usb_id"]):
+            subprocess.run(["systemctl", "--user", "start", SERVICE], check=False)
+        else:
+            subprocess.run(["systemctl", "--user", "stop", SERVICE], check=False)
+    elif cmd in ("toggle", "wake", "standby"):
+        if not service_active():
+            if cmd in ("toggle", "wake"):
+                subprocess.run(["systemctl", "--user", "start", SERVICE], check=False)
+                import time
+                for _ in range(20):
+                    res = ws_command(cfg, {"cmd": "wake"})
+                    if res:
+                        print(f"{CYAN}●{RST} J.A.R.V.I.S. → {BOLD}{res.get('state', 'ACTIVE')}{RST}")
+                        return
+                    time.sleep(0.25)
+                print(f"{AMBER}●{RST} Servizio avviato; riprova tra un secondo.")
+            else:
+                print(f"{DIM}J.A.R.V.I.S. è già spento.{RST}")
+            return
+        res = ws_command(cfg, {"cmd": cmd})
+        if res:
+            print(f"{CYAN}●{RST} J.A.R.V.I.S. → {BOLD}{res.get('state', 'OK')}{RST}")
+        else:
+            print(f"{RED}✖{RST} Impossibile contattare il demone WebSocket.")
+            sys.exit(1)
+    elif cmd == "groq":
+        if len(sys.argv) < 3 or not sys.argv[2].strip():
+            print(f"Uso: jarvis groq <LA_TUA_GROQ_API_KEY>")
+            sys.exit(1)
+        _set_secret("GROQ_API_KEY", sys.argv[2].strip())
+        print(f"{GREEN}●{RST} Chiave Groq salvata in ~/.config/jarvis/secrets.env (permessi 600) — attiva entro 5s!")
+    elif cmd == "gcal":
+        if len(sys.argv) < 3 or not sys.argv[2].strip():
+            print("Uso: jarvis gcal \"https://calendar.google.com/calendar/ical/.../private-.../basic.ics\"")
+            sys.exit(1)
+        url = sys.argv[2].strip()
+        import httpx
+        try:
+            r = httpx.get(url, timeout=8.0)
+            if r.status_code != 200 or "BEGIN:VCALENDAR" not in r.text[:200]:
+                print(f"{RED}✖{RST} URL non valido (HTTP {r.status_code}). Usa l'Indirizzo SEGRETO iCal (/private-.../basic.ics), non /public/!")
+                sys.exit(1)
+        except Exception as e:
+            print(f"{RED}✖{RST} Errore verifica URL: {e}")
+            sys.exit(1)
+        _set_secret("GCAL_ICS_URL", url)
+        print(f"{GREEN}●{RST} Google Calendar collegato e verificato (HTTP 200)! Puoi già chiedere a Jarvis i tuoi impegni.")
+    elif cmd in ("gcal-auth", "google-auth"):
+        cred_dst = HOME / ".config/jarvis/gcal_credentials.json"
+        tok_dst = HOME / ".config/jarvis/gcal_token.json"
+        if len(sys.argv) >= 3:
+            src = Path(sys.argv[2]).expanduser()
+            if not src.exists():
+                print(f"{RED}✖{RST} File non trovato: {src}")
+                sys.exit(1)
+            cred_dst.parent.mkdir(parents=True, exist_ok=True)
+            cred_dst.write_text(src.read_text())
+            os.chmod(cred_dst, 0o600)
+        if not cred_dst.exists():
+            print(f"{AMBER}Serve prima il file OAuth client_secret*.json da Google Cloud Console!{RST}")
+            print("Uso: jarvis google-auth ~/Scaricati/client_secret_....json")
+            sys.exit(1)
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        scopes = [
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.send",
+        ]
+        flow = InstalledAppFlow.from_client_secrets_file(str(cred_dst), scopes)
+        creds = flow.run_local_server(port=0)
+        tok_dst.write_text(creds.to_json())
+        os.chmod(tok_dst, 0o600)
+        print(f"{GREEN}●{RST} Account personale autorizzato (Calendar + Gmail lettura & invio con conferma)!")
+    elif cmd == "gmail-add":
+        if len(sys.argv) < 3 or not sys.argv[2].strip():
+            print("Uso: jarvis gmail-add <nome>   (es: jarvis gmail-add uni)")
+            sys.exit(1)
+        label = "".join(ch for ch in sys.argv[2].strip().lower() if ch.isalnum() or ch in ("_", "-"))
+        cred_dst = HOME / ".config/jarvis/gcal_credentials.json"
+        if not cred_dst.exists():
+            print(f"{RED}✖{RST} Manca ~/.config/jarvis/gcal_credentials.json — esegui prima 'jarvis google-auth'.")
+            sys.exit(1)
+        tok_dst = HOME / f".config/jarvis/gmail_{label}_token.json"
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        scopes = [
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.send",
+        ]
+        flow = InstalledAppFlow.from_client_secrets_file(str(cred_dst), scopes)
+        creds = flow.run_local_server(port=0)
+        tok_dst.write_text(creds.to_json())
+        os.chmod(tok_dst, 0o600)
+        print(f"{GREEN}●{RST} Secondo account Gmail '{label}' collegato (lettura + invio con conferma) in {tok_dst}!")
+    elif cmd == "voice":
+        choice = (sys.argv[2] if len(sys.argv) > 2 else "").lower()
+        if choice not in ("piper", "diego"):
+            print("Uso: jarvis voice [piper|diego]")
+            sys.exit(1)
+        c = load_cfg()
+        c["tts_engine"] = choice
+        CONFIG_PATH.write_text(json.dumps(c, indent=2) + "\n")
+        subprocess.run(["systemctl", "--user", "restart", SERVICE], check=False)
+        print(f"{CYAN}●{RST} Voce impostata su {BOLD}{choice}{RST} e servizio riavviato!")
+    elif cmd == "test-wake":
+        if service_active():
+            print(f"{AMBER}Nota:{RST} fermo temporaneamente jarvis.service durante il test...")
+            subprocess.run(["systemctl", "--user", "stop", SERVICE], check=False)
+        os.execv(str(VENV_PY), [str(VENV_PY), str(DAEMON_PY), "--test-wake"])
+    elif cmd == "logs":
+        os.execvp("journalctl", ["journalctl", "--user", "-u", SERVICE, "-f", "-n", "50"])
+    else:
+        print(f"Uso: jarvis [status|on|off|restart|toggle|wake|standby|dock-sync|test-wake|logs]")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+*.sqlite
+*.db
+secrets.env
+*token*.json
+*credentials*.json
+memory.json
+rules.md
+commands.yaml

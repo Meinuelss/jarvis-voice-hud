@@ -1,0 +1,18 @@
+commands:
+  - id: open_browser
+    phrases: ["apri browser", "apri chrome", "open chrome"]
+    hypr_exec: "google-chrome-stable"
+    say: "Apro subito Chrome."
+    toast: "APP // CHROME"
+
+  - id: open_terminal
+    phrases: ["apri terminale", "open terminal"]
+    hypr_exec: "kitty --title JARVIS_TERM"
+    say: "Terminale pronto."
+    toast: "KITTY // SHELL"
+
+  - id: media_toggle
+    phrases: ["pausa musica", "metti in pausa", "riprendi musica"]
+    exec_cmd: "playerctl play-pause"
+    say: "Fatto."
+    toast: "MEDIA // TOGGLE"

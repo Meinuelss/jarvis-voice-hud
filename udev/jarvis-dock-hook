@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Root udev hook: avvia/ferma jarvis.service per l'utente manu solo se Hyprland è attivo
+ACTION="${1:-}"
+TARGET_USER="manu"
+TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || echo 1000)"
+RUNTIME_DIR="/run/user/${TARGET_UID}"
+
+# Esegui in background per non bloccare udev
+(
+    [[ -d "$RUNTIME_DIR" ]] || exit 0
+    if [[ "$ACTION" == "start" ]]; then
+        # Attendi 2s affinché audio/monitor della dock si stabilizzino
+        sleep 2
+        # Avvia solo se la sessione Hyprland dell'utente è attiva
+        pgrep -u "$TARGET_USER" -x Hyprland >/dev/null 2>&1 || exit 0
+        su - "$TARGET_USER" -c "XDG_RUNTIME_DIR=$RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=unix:path=$RUNTIME_DIR/bus systemctl --user start jarvis.service" >/dev/null 2>&1
+    elif [[ "$ACTION" == "stop" ]]; then
+        su - "$TARGET_USER" -c "XDG_RUNTIME_DIR=$RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=unix:path=$RUNTIME_DIR/bus systemctl --user stop jarvis.service" >/dev/null 2>&1
+        pkill -u "$TARGET_USER" -f "quickshell -p .*jarvis/hud" >/dev/null 2>&1 || true
+    fi
+) &
+exit 0

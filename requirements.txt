@@ -1,0 +1,14 @@
+openwakeword==0.4.0
+onnxruntime
+numpy
+pyte
+websockets
+edge-tts
+SpeechRecognition
+httpx
+pyserial
+icalendar
+recurring-ical-events
+google-api-python-client
+google-auth-oauthlib
+pyyaml

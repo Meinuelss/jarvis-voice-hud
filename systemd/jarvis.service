@@ -1,0 +1,15 @@
+[Unit]
+Description=J.A.R.V.I.S. Voice HUD & AGY Gemini Live Daemon
+After=graphical-session.target pipewire.service pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/jarvis/venv/bin/python %h/jarvis-voice-hud/daemon/jarvis_daemon.py
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=graphical-session.target

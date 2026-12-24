@@ -1,0 +1,3 @@
+# Attiva automaticamente J.A.R.V.I.S. solo quando il ThinkPad è collegato alla dock USB (Realtek 0bda:8153)
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8153", RUN+="/usr/local/bin/jarvis-dock-hook start"
+ACTION=="remove", SUBSYSTEM=="usb", ENV{PRODUCT}=="bda/8153/*", RUN+="/usr/local/bin/jarvis-dock-hook stop"
